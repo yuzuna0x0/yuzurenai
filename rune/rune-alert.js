@@ -225,7 +225,7 @@ function showFixedInfo() {
 }
 
 function positionRegion() {
-  if (stream && video.videoWidth && video.videoHeight && !dragging) showRegion();
+  if (stream && !captureStalled && video.videoWidth && video.videoHeight && !dragging) showRegion();
 }
 
 function clearMapTracking() {
@@ -288,7 +288,7 @@ function refreshMap(src, width, height, sample, force = false) {
 
 function checkMapPosition() {
   mapTimer = null;
-  if (!stream || !useDefaultRegion) return;
+  if (!stream || captureStalled || !useDefaultRegion) return;
   const latestFrame = frameReader?.latest;
   const w = latestFrame ? latestFrame.displayWidth : video.videoWidth;
   const h = latestFrame ? latestFrame.displayHeight : video.videoHeight;
@@ -381,7 +381,7 @@ function stopBlinkLoop() {
 function syncStatusDisplay() {
   const covered = stream && useDefaultRegion && mapTracker.state === "covered";
   const partial = stream && useDefaultRegion && mapTracker.state === "partial";
-  const text = currentFound ? "룬 감지!" :
+  const text = captureStalled ? "화면 공유 멈춤" : currentFound ? "룬 감지!" :
     partial ? "미니맵 일부 가림" : covered ? "미니맵 가려짐" :
     stream ? (!normRegion ? (useDefaultRegion || findPending ? "미니맵 찾는 중" : "영역 지정 필요") : "룬 없음") :
     pendingShare ? "창 선택 중" : "감지 대기 중";
@@ -400,7 +400,9 @@ function syncStatusDisplay() {
   document.body.classList.toggle("sharing", Boolean(stream));
   document.body.classList.toggle("pending", Boolean(pendingShare));
   const detail = document.getElementById("statusHint");
-  detail.textContent = currentFound
+  detail.textContent = captureStalled
+    ? "새 화면을 기다리고 있어요. 공유 창을 확인해 주세요. 화면이 갱신되면 자동으로 재개합니다."
+    : currentFound
     ? "선택한 영역에서 룬을 찾았어요."
     : stream
       ? (partial && mapTracker.uncertain ? "가림 범위를 확인하기 어려워 기존 감지 영역을 유지합니다." :
@@ -758,6 +760,37 @@ function restartTimer() {
 // ===== 백그라운드 탭에서도 프레임을 받기 위한 트랙 프로세서 =====
 // <video> 요소는 탭이 가려지면 프레임 갱신이 멈출 수 있어서, 트랙에서 직접 프레임을 읽음
 let frameReader = null;
+let captureStalled = false, lastCaptureAt = 0, captureStamp = null;
+const STALL_MS = 3500;
+
+// Frame arrival is independent of the user's scan interval. A stationary
+// scene with new frames is still live. A frozen image is never a rune clear.
+function checkCaptureFlow() {
+  if (!stream) return false;
+  const frame = frameReader?.latest;
+  const now = performance.now();
+  const ready = frame || video.readyState >= 2;
+  const stamp = frame ? "track:" + frame.timestamp :
+    "video:" + (video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.currentTime);
+  if (ready && stamp !== captureStamp) {
+    captureStamp = stamp;
+    lastCaptureAt = now;
+    if (captureStalled) {
+      captureStalled = false;
+      if (useDefaultRegion) clearMapTracking();
+      else positionRegion();
+      syncStatusDisplay();
+    }
+  } else if (!captureStalled && now - lastCaptureAt >= STALL_MS) {
+    captureStalled = true;
+    clearMapTracking();
+    selBox.style.display = "none";
+    clearRegionResult();
+    aiHint.textContent = "감지 일시 정지";
+    syncStatusDisplay();
+  }
+  return !captureStalled;
+}
 
 function stopFrameReader() {
   frameReader?.stop();
@@ -795,6 +828,8 @@ function updateSubText() {
     text = `감지 후 ${fmtMs(now - foundSinceTs)}`;
   } else if (nextRuneAt) {
     text = (timeLeft < 0 ? "예정 시간 경과 " : "다음 룬까지 ") + timeText;
+  } else if (captureStalled) {
+    text = "새 화면이 들어오면 자동으로 재개합니다.";
   }
   const clock = document.getElementById("timerDisplay");
   if (clock.textContent !== timeText) clock.textContent = timeText;
@@ -831,6 +866,8 @@ function stopSharing() {
     return;
   }
   stopTimer();
+  captureStalled = false;
+  captureStamp = null;
   checkCaptureSize = null;
   if (stream) {
     stream.getTracks().forEach((t) => t.stop());
@@ -950,6 +987,9 @@ startBtn.addEventListener("click", async () => {
       return;
     }
     stream = captured;
+    lastCaptureAt = performance.now();
+    captureStamp = null;
+    captureStalled = false;
     clearMapTracking();
     findPending = !useDefaultRegion && !normRegion;
     findFailed = false;
@@ -1168,7 +1208,7 @@ stageWrap.addEventListener("pointercancel", () => {
 new ResizeObserver(positionRegion).observe(video);
 
 function scanFrame() {
-  if (!stream) return;
+  if (!checkCaptureFlow()) return;
   updateSubText(); // 백그라운드에서도 감지 후 시간/카운트다운 갱신
 
   // 가능하면 트랙에서 직접 받은 최신 프레임을 사용, 아니면 <video> 사용
@@ -1384,7 +1424,11 @@ document.getElementById("cycleClearBtn").addEventListener("click", () => {
   nextRuneAt = null;
   updateSubText();
 });
-setInterval(updateSubText, 500);
+setInterval(() => {
+  const wasStalled = captureStalled;
+  if (checkCaptureFlow() && wasStalled) scanFrame();
+  updateSubText();
+}, 500);
 
 // Commit after editing so typing "90" never briefly lowers the cutoff to 9.
 aiScoreInput.addEventListener("keydown", (event) => {
